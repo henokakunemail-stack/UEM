@@ -12,7 +12,7 @@
 import { db, nowIso, insertReturning, nullSafeEq, likeEscape, like } from '../db.js';
 import { audit } from '../auth.js';
 import { sendJson, sendError, readBody } from '../http.js';
-import { registerAgent, touchAgent, revokeAgent, consumeEnrollmentToken } from '../agents.js';
+import { touchAgent, revokeAgent, consumeEnrollmentToken, newToken } from '../agents.js';
 
 const MAX_SOFTWARE_ROWS = 5000;
 const MAX_HARDWARE_ROWS = 500;
@@ -152,8 +152,22 @@ export function registerInventoryRoutes(r) {
     if (keys.includes('hostname')) {
       const h = String(b.hostname).trim();
       if (!h || h.length > 255) return sendError(res, 400, 'hostname must be 1-255 chars');
+      b.hostname = h;
+      const target = await db.get('SELECT decommissioned_at FROM computers WHERE id = $1', [params.id]);
+      if (target && target.decommissioned_at === null) {
+        const clash = await db.get(
+          `SELECT id FROM computers
+            WHERE lower(trim(hostname)) = lower(trim($1)) AND id <> $2 AND decommissioned_at IS NULL`,
+          [h, params.id]
+        );
+        if (clash) return sendError(res, 409, `hostname already used by active computer ${clash.id}`);
+      }
     }
-    const vals = keys.map((k) => (k === 'tags' && Array.isArray(b.tags) ? JSON.stringify(b.tags) : b[k]));
+    const vals = keys.map((k) => {
+      if (k === 'tags' && Array.isArray(b.tags)) return JSON.stringify(b.tags);
+      if (k === 'hostname') return String(b.hostname).trim();
+      return b[k];
+    });
     await db.run(
       `UPDATE computers SET ${keys.map((k, i) => `${k} = $${i + 1}`).join(', ')}, updated_at = $${keys.length + 1} WHERE id = $${keys.length + 2}`,
       [...vals, nowIso(), params.id]
@@ -347,26 +361,78 @@ export function registerInventoryRoutes(r) {
     const reason = await consumeEnrollmentToken(b?.enrollmentToken);
     if (reason) return sendError(res, 403, reason);
 
+    // Enrollment is idempotent per active hostname: a machine that re-enrolls (reinstall,
+    // reused image) reuses its existing active row and gets a fresh credential; the prior
+    // active agent is revoked in the same transaction, so the old token stops working.
+    // Without this every enroll left a second active row for the same hostname.
     const ts = nowIso();
-    const ins = await db.run(
-      insertReturning(
-        `INSERT INTO computers (hostname, fqdn, ip, os, os_version, manufacturer, model, serial,
-                                cpu, ram_mb, disk_gb, agent_version, last_seen, status, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'online',$13,$13) RETURNING id`
-      ),
-      [hostname, b.fqdn ?? null, b.ip ?? null, b.os ?? null, b.osVersion ?? null,
-       b.manufacturer ?? null, b.model ?? null, b.serial ?? null, b.cpu ?? null,
-       Number(b.ramMb) || null, Number(b.diskGb) || null, b.agentVersion ?? null, ts]
-    );
-    const token = await registerAgent(ins.lastID, b.agentVersion);
+    const enrollFields = [
+      hostname, b.fqdn ?? null, b.ip ?? null, b.os ?? null, b.osVersion ?? null,
+      b.manufacturer ?? null, b.model ?? null, b.serial ?? null, b.cpu ?? null,
+      Number(b.ramMb) || null, Number(b.diskGb) || null, b.agentVersion ?? null, ts,
+    ];
+
+    const claim = async (t) => {
+      const existing = await t.get(
+        `SELECT id FROM computers
+          WHERE lower(trim(hostname)) = lower(trim($1)) AND decommissioned_at IS NULL
+          ORDER BY id LIMIT 1`,
+        [hostname]
+      );
+      let computerId;
+      if (existing) {
+        computerId = existing.id;
+        await t.run(
+          `UPDATE computers SET hostname = $1, fqdn = $2, ip = $3, os = $4, os_version = $5,
+                  manufacturer = $6, model = $7, serial = $8, cpu = $9, ram_mb = $10, disk_gb = $11,
+                  agent_version = $12, last_seen = $13, status = 'online', updated_at = $13
+            WHERE id = $14`,
+          [...enrollFields, computerId]
+        );
+        await t.run(
+          "UPDATE agents SET status = 'revoked' WHERE computer_id = $1 AND status = 'active'",
+          [computerId]
+        );
+      } else {
+        const ins = await t.run(
+          insertReturning(
+            `INSERT INTO computers (hostname, fqdn, ip, os, os_version, manufacturer, model, serial,
+                                    cpu, ram_mb, disk_gb, agent_version, last_seen, status, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'online',$13,$13) RETURNING id`
+          ),
+          enrollFields
+        );
+        computerId = ins.lastID;
+      }
+      const agentToken = newToken();
+      await t.run(
+        `INSERT INTO agents (computer_id, auth_token, status, first_seen, last_seen, agent_version, created_at)
+         VALUES ($1,$2,'active',$3,$3,$4,$5)`,
+        [computerId, agentToken, ts, b.agentVersion ?? null, ts]
+      );
+      return { computerId, agentToken };
+    };
+
+    let result;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        result = await db.tx(claim);
+        break;
+      } catch (e) {
+        // Two concurrent enrolls for the same hostname: the unique index rejects the
+        // second insert; retry once and it takes the reuse branch instead.
+        const unique = e?.code === '23505' || /UNIQUE constraint failed/i.test(String(e?.message || ''));
+        if (!unique || attempt >= 1) throw e;
+      }
+    }
     // cadenceFor, not DEFAULT_CADENCE: the agent reads `cadence.collect` to decide what
     // to gather, and DEFAULT_CADENCE has no such key. Returning it made every newly
     // enrolled machine send a bare first heartbeat — no hardware, no software — and
     // wait a full cycle for the second one to correct it.
     sendJson(res, 201, {
-      computerId: ins.lastID,
-      agentToken: token,
-      cadence: await cadenceFor(ins.lastID),
+      computerId: result.computerId,
+      agentToken: result.agentToken,
+      cadence: await cadenceFor(result.computerId),
     });
   });
 
@@ -374,6 +440,16 @@ export function registerInventoryRoutes(r) {
     const b = await readBody(req);
     const hostname = String(b?.hostname || '').trim();
     if (!hostname) return sendError(res, 400, 'hostname required');
+
+    // A heartbeat that renames this machine onto another active computer's hostname
+    // would violate idx_computers_hostname_active mid-UPDATE; refuse it cleanly instead
+    // of letting the agent's tick fail with a 500 on every poll.
+    const clash = await db.get(
+      `SELECT id FROM computers
+        WHERE lower(trim(hostname)) = lower(trim($1)) AND id <> $2 AND decommissioned_at IS NULL`,
+      [hostname, agent.computerId]
+    );
+    if (clash) return sendError(res, 409, `hostname ${hostname} already used by active computer ${clash.id}`);
 
     await touchAgent(agent.agentId, b.agentVersion);
     const ts = nowIso();

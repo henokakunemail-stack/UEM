@@ -19,7 +19,8 @@
     "migrate:down": "node scripts/migrate.mjs down",
     "migrate:check": "node scripts/migrate.mjs check",
     "audit:roles": "node scripts/audit-role-rules.mjs",
-    "audit:mutate": "node scripts/mutate-error-mask.mjs"
+    "audit:mutate": "node scripts/mutate-error-mask.mjs",
+    "dedupe:hostnames": "node scripts/dedupe-hostnames.mjs"
   },
   "dependencies": {
     "pg": "^8.23.1"

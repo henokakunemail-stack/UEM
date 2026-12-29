@@ -1322,9 +1322,9 @@ test('a failed job is requeued until attempts are exhausted', async () => {
 // rollout looked incomplete in the console no matter what the agent reported.
 test('a completed install settles its deployment target row', async () => {
   const cookie = await login('admin', ADMIN_PW);
-  const { agentToken, computerId } = await enroll('WS-DEPLOY-1');
+  const { agentToken, computerId } = await enroll('WS-DEPLOY-SETTLE-1');
   await agentFetch(agentToken, '/api/agent/heartbeat', {
-    method: 'POST', body: JSON.stringify({ hostname: 'WS-DEPLOY-1' }),
+    method: 'POST', body: JSON.stringify({ hostname: 'WS-DEPLOY-SETTLE-1' }),
   });
 
   const upload = await fetch(`${base}/api/packages`, {
@@ -1377,9 +1377,9 @@ test('a completed install settles its deployment target row', async () => {
 
 test('a completed patch settles its patch target row', async () => {
   const cookie = await login('admin', ADMIN_PW);
-  const { agentToken, computerId } = await enroll('WS-PATCH-1');
+  const { agentToken, computerId } = await enroll('WS-PATCH-SETTLE-1');
   await agentFetch(agentToken, '/api/agent/heartbeat', {
-    method: 'POST', body: JSON.stringify({ hostname: 'WS-PATCH-1' }),
+    method: 'POST', body: JSON.stringify({ hostname: 'WS-PATCH-SETTLE-1' }),
   });
   const patch = (await (await api(cookie, '/api/patches', {
     method: 'POST',
@@ -2476,4 +2476,54 @@ test('directory sync is admin-only in both directions', async () => {
   // The positive case, so a rule that refused everyone would not pass as "secure".
   assert.equal((await api(admin2, '/api/directory-sync/sources')).status, 200);
   assert.equal((await api(admin2, `/api/directory-sync/sources/${id}`)).status, 200);
+});
+
+// ---- duplicate hostnames ------------------------------------------------
+
+test('re-enrolling an active hostname reuses the row and revokes the old agent', async () => {
+  const first = await enroll('WS-DUP-HOST');
+  const second = await enroll('  ws-dup-host  ');
+  assert.equal(second.computerId, first.computerId, 're-enroll must reuse the active computer row');
+
+  const rows = await db.all(
+    "SELECT id FROM computers WHERE lower(trim(hostname)) = 'ws-dup-host' AND decommissioned_at IS NULL"
+  );
+  assert.equal(rows.length, 1, `expected one active row, got ${rows.length}`);
+
+  const agents = await db.all(
+    "SELECT status FROM agents WHERE computer_id = $1 ORDER BY id", [first.computerId]
+  );
+  assert.equal(agents.filter((a) => a.status === 'active').length, 1, 'only the newest agent may stay active');
+  assert.equal(agents.filter((a) => a.status === 'revoked').length, 1, 'the prior agent must be revoked');
+
+  const oldHb = await agentFetch(first.agentToken, '/api/agent/heartbeat', {
+    method: 'POST', body: JSON.stringify({ hostname: 'WS-DUP-HOST' }),
+  });
+  assert.equal(oldHb.status, 401, 'the revoked token must stop working');
+  const newHb = await agentFetch(second.agentToken, '/api/agent/heartbeat', {
+    method: 'POST', body: JSON.stringify({ hostname: 'WS-DUP-HOST' }),
+  });
+  assert.equal(newHb.status, 200, `new token heartbeat failed: ${await newHb.clone().text()}`);
+});
+
+test('PATCH and heartbeat refuse renaming onto another active hostname', async () => {
+  const a = await enroll('WS-CLASH-A');
+  const b = await enroll('WS-CLASH-B');
+  const cookie = await login('admin', ADMIN_PW);
+
+  const rename = await api(cookie, `/api/computers/${a.computerId}`, {
+    method: 'PATCH', body: JSON.stringify({ hostname: 'ws-clash-b' }),
+  });
+  assert.equal(rename.status, 409, `expected 409 on clashing rename, got ${rename.status}`);
+
+  const same = await api(cookie, `/api/computers/${a.computerId}`, {
+    method: 'PATCH', body: JSON.stringify({ hostname: 'ws-clash-a' }),
+  });
+  assert.equal(same.status, 200, 'renaming a machine to its own hostname (case change) must work');
+
+  const hb = await agentFetch(a.agentToken, '/api/agent/heartbeat', {
+    method: 'POST', body: JSON.stringify({ hostname: 'WS-CLASH-B' }),
+  });
+  assert.equal(hb.status, 409, `expected 409 on clashing heartbeat, got ${hb.status}`);
+  assert.ok(b.computerId, 'second machine still exists');
 });
