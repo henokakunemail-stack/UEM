@@ -1,0 +1,25 @@
+node_modules/
+storage/
+agent/.state/
+tmp-expanded/
+# Staged agent payload. install-agent.ps1 reads both from its own directory
+# (install-agent.ps1:252-253), so a script-mode run drops copies in packaging/
+# -- not only in svc-host/. Without these two lines the 11 KB UemAgentService.exe
+# and its agent.mjs copy would be committable, and the exe has no build provenance.
+packaging/svc-host/*.exe
+packaging/*.exe
+packaging/agent.mjs
+*.db
+*.db.*
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+*.log
+*.out
+*.err
+*.env
+.env.*
+# Nested agent-office checkout, not part of this app
+henokakunemail-stack/

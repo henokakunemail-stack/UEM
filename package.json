@@ -1,0 +1,27 @@
+{
+  "name": "uem",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Endpoint management system: inventory, deployment, patching, scripting, remote control",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "npm run audit:roles && npm run audit:mutate && node --import ./tests/setup.mjs --test \"tests/**/*.test.js\" \"tests/**/*.test.mjs\"",
+    "test:sqlite": "npm run audit:roles && npm run audit:mutate && node --import ./tests/setup.mjs --test \"tests/**/*.test.js\" \"tests/**/*.test.mjs\"",
+    "test:unit": "node --import ./tests/setup.mjs --test \"tests/**/*.test.js\" \"tests/**/*.test.mjs\"",
+    "test:pg": "node tests/run-pg.mjs",
+    "migrate": "node scripts/migrate.mjs status",
+    "migrate:up": "node scripts/migrate.mjs up",
+    "migrate:down": "node scripts/migrate.mjs down",
+    "migrate:check": "node scripts/migrate.mjs check",
+    "audit:roles": "node scripts/audit-role-rules.mjs",
+    "audit:mutate": "node scripts/mutate-error-mask.mjs"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
+  }
+}

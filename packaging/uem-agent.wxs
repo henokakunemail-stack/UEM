@@ -1,0 +1,254 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  UEM Windows Agent - WiX Toolset v3 installer source.
+
+  NOTE ON COMMENT SYNTAX: XML forbids a doubled hyphen anywhere inside a comment,
+  so this header deliberately spells ranges as "25 to 26" and code as "line 27".
+  Do not reintroduce em dashes or doubled hyphens here; candle.exe rejects the whole file.
+
+  Every claim below is traced to a file that was read. Line numbers are from the
+  tree as of 2026-10-01.
+
+  agent/agent.mjs
+     25  UEM_SERVER            server base URL, default http://127.0.0.1:3000
+     26  UEM_STATE_DIR         state dir, default <script dir>\.state
+     27  STATE_FILE            <state dir>\agent.json, holds the burned credential
+     52  log() writes JSON to STDOUT. The agent writes no log file of its own.
+    185  UEM_AGENT_TIMEOUT_MS  per-request timeout, default 300000
+    204  POST /api/agent/enroll; the body field is "enrollmentToken" (line 211)
+    425  UEM_ENROLLMENT_TOKEN is consulted ONLY when no credential is on disk
+    446  the only command-line flags are the once flag and the enroll flag with a token
+
+  src/routes/inventory.js
+    324  POST /api/agent/enroll requires a non-empty "hostname" or 400
+    328  consumes "enrollmentToken"; a reason string becomes HTTP 403
+    347  returns 201 { computerId, agentToken, cadence }
+
+  src/agents.js
+     26  enrollment tokens default to maxUses = 1
+
+  server.js
+     21  PORT is PORT or 3000
+    206  every non-enroll agent route authenticates on the x-agent-token header
+    281  /health needs no credential and is the one endpoint an installer may probe
+
+  package.json
+      8  "engines": { "node": ">=22" }
+
+  Consequences for this file:
+
+  1. Node is genuinely required. agent.mjs is an ES module (package.json
+     "type": "module") executed by the node binary; there is no bundled .exe and
+     the agent does not install itself. So node.exe is located at install time
+     through the Node MSI's own registry value HKLM\SOFTWARE\Node.js\InstallPath.
+     No install path is hardcoded anywhere in this file: that value works for
+     Program Files, Program Files (x86) and a fully custom directory, and it is
+     the same lookup the Node installer itself uses.
+
+  2. The service cannot be node.exe. The SCM only starts a process that calls
+     StartServiceCtrlDispatcher, which node.exe never calls, so a binPath of
+     node.exe yields a service that fails with error 1053 and never runs.
+     ServiceInstall therefore points at UemAgentService.exe, a small host whose
+     only job is to launch `node agent.mjs` with the right environment, enforce
+     the engines.node floor at start, and tee the child's stdout to a log file
+     the agent itself never writes. Source: svc-host\UemAgentService.cs.
+
+  3. No enroll flag is passed. loop() at agent.mjs line 425 reads
+     UEM_ENROLLMENT_TOKEN only when state.token is empty, so a service start on an
+     already-enrolled machine resumes the burned-in credential. Passing enroll would
+     would burn a fresh one-use token on every reboot and then fail, because
+     maxUses defaults to 1 (src/agents.js line 26).
+
+  4. Configuration travels through the registry, not a service environment block.
+     MSI has no facility to write a service's environment, and a service cannot
+     inherit one from the msiexec process that created it. HKLM\SOFTWARE\UEM\Agent
+     is the smallest thing that actually works, and the host reads it directly.
+
+  Build: see packaging\build-msi.md. WiX v3 is not required to read this file.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="UEM Windows Agent"
+           Language="1033"
+           Version="0.2.0"
+           Manufacturer="UEM"
+           UpgradeCode="fddd79bf-de52-496d-a20b-19875f9f5c88">
+
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Description="UEM Windows endpoint agent (Windows service, Node.js 22+, auto-enroll)" />
+
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of the UEM Windows Agent is already installed. Remove it before installing this one." />
+
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- Operator-supplied. Silent install:
+           msiexec /i uem-agent.msi SERVERURL="https://uem.example.com" \
+                                    ENROLLMENTTOKEN="<64 hex chars>" /qn
+         These are PUBLIC properties: uppercase and set on the command line.
+         Neither has a default. A wrong URL otherwise produces an agent that
+         quietly never enrolls, so the install fails early instead. -->
+    <Property Id="SERVERURL" Secure="yes" />
+    <Property Id="ENROLLMENTTOKEN" Secure="yes" />
+    <Property Id="INSTALLDIR" Secure="yes" />
+
+    <!-- Locate node.
+         Node MSI writes InstallPath (and Version) to HKLM\SOFTWARE\Node.js.
+         64-bit and 32-bit are searched separately; the 64-bit host prefers the
+         64-bit node, and a 64-bit node can run this agent because it has no
+         native dependencies. -->
+    <Property Id="NODEINSTALLDIR64">
+      <RegistrySearch Id="NodeInstallDirSearch64" Root="HKLM"
+                      Key="SOFTWARE\Node.js" Name="InstallPath" Type="raw" />
+    </Property>
+    <Property Id="NODEINSTALLDIR32">
+      <RegistrySearch Id="NodeInstallDirSearch32" Root="HKLM"
+                      Key="SOFTWARE\WOW6432Node\Node.js" Name="InstallPath" Type="raw" />
+    </Property>
+    <Property Id="NODEDIR64">
+      <DirectorySearch Id="NodeDirSearch64" Path="[NODEINSTALLDIR64]" Depth="0" Type="raw" />
+    </Property>
+    <Property Id="NODEDIR32">
+      <DirectorySearch Id="NodeDirSearch32" Path="[NODEINSTALLDIR32]" Depth="0" Type="raw" />
+    </Property>
+    <!-- FileSearch sets NODEEXE64 to the full path of node.exe, which is what
+         makes the launch condition a real presence check rather than a guess. -->
+    <Property Id="NODEEXE64">
+      <FileSearch Id="NodeExeSearch64" Path="[NODEDIR64]" Name="node.exe" />
+    </Property>
+    <Property Id="NODEEXE32">
+      <FileSearch Id="NodeExeSearch32" Path="[NODEDIR32]" Name="node.exe" />
+    </Property>
+
+    <Property Id="NODEVERSION64">
+      <RegistrySearch Id="NodeVersionSearch64" Root="HKLM"
+                      Key="SOFTWARE\Node.js" Name="Version" Type="raw" />
+    </Property>
+    <Property Id="NODEVERSION32">
+      <RegistrySearch Id="NodeVersionSearch32" Root="HKLM"
+                      Key="SOFTWARE\WOW6432Node\Node.js" Name="Version" Type="raw" />
+    </Property>
+
+    <!-- MSI condition language has no arithmetic and no SUBSTR, so a version
+         compare here is a string compare. It is correct for the two-digit majors
+         that exist today (22.x, 24.x) and would misjudge a single-digit major.
+         That is why it is a fast pre-check only: the service host runs
+         `node -p process.versions.node` and refuses to start on anything below
+         22, which is the authoritative gate and also catches a node downgrade
+         that happens after this package is already installed. -->
+    <Property Id="NODEVER64OK"><![CDATA[NOT NODEVERSION64 OR NODEVERSION64 >= "22"]]></Property>
+    <Property Id="NODEVER32OK"><![CDATA[NOT NODEVERSION32 OR NODEVERSION32 >= "22"]]></Property>
+    <Property Id="NODEVEROK"><![CDATA[NODEVER64OK OR NODEVER32OK]]></Property>
+
+    <LaunchCondition Message="Node.js is required (package.json engines.node &gt;= 22) but no node.exe was found. Install Node.js x64 from https://nodejs.org/ and run this package again.">
+      <![CDATA[Installed OR NODEEXE64 OR NODEEXE32]]>
+    </LaunchCondition>
+    <LaunchCondition Message="The installed Node.js is older than the required major version 22 (package.json engines.node &gt;= 22). Upgrade Node.js, then run this package again.">
+      <![CDATA[Installed OR NODEVEROK]]>
+    </LaunchCondition>
+    <LaunchCondition Message="Both SERVERURL and ENROLLMENTTOKEN are required. Example: msiexec /i uem-agent.msi SERVERURL=&quot;https://uem.example.com&quot; ENROLLMENTTOKEN=&quot;...&quot; /qn">
+      <![CDATA[Installed OR (SERVERURL AND ENROLLMENTTOKEN)]]>
+    </LaunchCondition>
+
+    <Condition Message="This package is per-machine 64-bit only.">VersionNT64</Condition>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFilesFolder">
+        <Directory Id="UEMPROGDIR" Name="UEM">
+          <Directory Id="AGENTINSTALLDIR" Name="Agent">
+            <Directory Id="AGENTBINDIR" Name="bin" />
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="CommonAppDataFolder">
+        <Directory Id="UEMDATADIR" Name="UEM">
+          <Directory Id="AGENTSTATEDIR" Name="state" />
+          <Directory Id="AGENTLOGDIR" Name="logs" />
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <ComponentGroup Id="ProductComponents">
+      <Component Id="AgentServiceHost" Guid="789dab51-e94b-40c8-8351-5e583757afbf"
+                 Directory="AGENTBINDIR" Bitness="always64">
+        <!-- host and agent.mjs MUST sit in the same folder: the host resolves the
+             script as Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "agent.mjs") -->
+        <File Id="UemAgentServiceExe" Name="UemAgentService.exe"
+              Source="UemAgentService.exe" KeyPath="yes" />
+        <File Id="AgentScript" Name="agent.mjs" Source="agent.mjs" KeyPath="yes" />
+      </Component>
+
+      <Component Id="AgentConfig" Guid="5393b206-a1e6-4157-adc8-5de86a76800c"
+                 Directory="UEMDATADIR" Bitness="always64">
+        <!-- Read by the host. This is how SERVERURL/ENROLLMENTTOKEN reach the
+             agent: MSI cannot set a service environment (see header note 4). -->
+        <RegistryKey Root="HKLM" Key="SOFTWARE\UEM\Agent">
+          <RegistryValue Name="InstallDir" Type="string" Value="[AGENTINSTALLDIR]" KeyPath="yes" />
+          <RegistryValue Name="ServerUrl" Type="string" Value="[SERVERURL]" />
+          <RegistryValue Name="EnrollmentToken" Type="string" Value="[ENROLLMENTTOKEN]" />
+          <RegistryValue Name="StateDir" Type="string" Value="[AGENTSTATEDIR]" />
+          <RegistryValue Name="LogDir" Type="string" Value="[AGENTLOGDIR]" />
+          <RegistryValue Name="RequiredNodeMajor" Type="integer" Value="22" />
+        </RegistryKey>
+      </Component>
+
+      <Component Id="AgentStateDirComponent" Guid="79cdf655-a834-40d2-afeb-b1c777d5fe75"
+                 Directory="AGENTSTATEDIR" Bitness="always64">
+        <CreateFolder />
+        <!-- agent.json holds the burned-in per-machine credential in plaintext
+             (agent.mjs line 27). Created by the service running as LocalSystem,
+             so the ACL is SYSTEM/Administrators only by inheritance. -->
+        <RegistryValue Root="HKLM" Name="AgentStateDirPresent" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder On="uninstall" />
+      </Component>
+
+      <Component Id="AgentLogDirComponent" Guid="8003f999-cb81-4859-a201-4669eaaefa02"
+                 Directory="AGENTLOGDIR" Bitness="always64">
+        <CreateFolder />
+        <RegistryValue Root="HKLM" Name="AgentLogDirPresent" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="UEM Agent" Level="1"
+             ConfigurableDirectory="AGENTINSTALLDIR"
+             Description="Installs agent.mjs and runs it as the UEMAgent Windows service.">
+      <ComponentGroupRef Id="ProductComponents" />
+    </Feature>
+
+    <!-- ownProcess: the host is a real console binary that calls ServiceBase.Run,
+         not a shared svchost process. Account LocalSystem is deliberate; see
+         packaging\README.md "Which account runs the service". -->
+    <ServiceInstall Id="UemAgentServiceInstall"
+                    Name="UEMAgent"
+                    DisplayName="UEM Endpoint Agent"
+                    Description="Reports inventory to the UEM server and executes the jobs it dispatches."
+                    Type="ownProcess"
+                    Start="auto"
+                    ErrorControl="normal"
+                    Account="LocalSystem"
+                    Vital="yes"
+                    FileRef="UemAgentServiceExe" />
+
+    <ServiceControl Id="UemAgentServiceControl"
+                    Name="UEMAgent"
+                    Start="install"
+                    Stop="both"
+                    Remove="uninstall"
+                    Wait="yes" />
+
+    <InstallExecuteSequence>
+      <!-- Order is load-bearing, not cosmetic:
+             RemoveExistingProducts right after InstallInitialize so the OLD
+             product's own ServiceControl stops the running service before any new
+             file is written over a mapped binary;
+             StopServices/StartServices relative to the file tables so the service
+             is never running against a half-written binary. -->
+      <RemoveExistingProducts After="InstallInitialize" />
+      <ServiceControl Id="UemAgentServiceControl" Before="StartServices" />
+      <ServiceControl Id="UemAgentServiceControl" Before="StopServices" />
+    </InstallExecuteSequence>
+  </Product>
+</Wix>

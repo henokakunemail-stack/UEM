@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UEM — Endpoint Management</title>
+<!-- External stylesheet: the server sends `style-src 'self'`, which blocks an inline
+     <style> block. Same for scripts — `script-src 'self'`, so app.js is a module. -->
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+
+<!-- Login: centered card over a dimmed gradient backdrop. Visible before JS boots so a
+     failed module load never leaves a blank page; showApp() hides it on success. -->
+<div id="login">
+  <div class="login-bg-glow glow-1" aria-hidden="true"></div>
+  <div class="login-bg-glow glow-2" aria-hidden="true"></div>
+  <button id="loginThemeToggle" class="theme-toggle-btn login-theme-toggle" type="button" aria-label="Toggle theme" title="Toggle theme"></button>
+  <div class="login-card">
+    <div class="brand brand-lg">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor"
+             stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 2L3 7v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V7l-9-5z"/>
+          <path d="M9 12l2 2 4-4"/>
+        </svg>
+      </span>
+      <div class="brand-text">
+        <b>UEM</b><i>Endpoint Security & Management</i>
+      </div>
+    </div>
+    <div class="login-badge">
+      <span class="pulse-dot"></span>
+      <!-- Filled from /api/health after login. It said "Postgres 16 Active" as static
+         markup while the default DB_DRIVER is sqlite, so the one thing an operator
+         reads to know what is underneath them could be simply false. -->
+        <span id="loginDriver">Enterprise Console</span>
+    </div>
+    <form id="loginForm">
+      <label class="fl" for="u">Username</label>
+      <div class="input-wrap">
+        <input id="u" placeholder="admin" autocomplete="username" required autofocus>
+      </div>
+      <label class="fl" for="p">Password</label>
+      <div class="input-wrap">
+        <input id="p" type="password" placeholder="••••••••" autocomplete="current-password" required>
+      </div>
+      <button type="submit" class="btn block brand-btn">Masuk ke Konsol</button>
+      <p id="loginErr" class="err" role="alert" aria-live="assertive"></p>
+    </form>
+    <p class="dim login-foot">Role-based access control · Autentikasi sesi tersinkronisasi</p>
+  </div>
+</div>
+
+<div id="app" class="hidden">
+  <div class="shell">
+    <aside id="sidebar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor"
+               stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L3 7v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V7l-9-5z"/>
+            <path d="M9 12l2 2 4-4"/>
+          </svg>
+        </span>
+        <div class="brand-text"><b>UEM</b><i>Endpoint Ops</i></div>
+      </div>
+      <!-- This was a static string with a permanently pulsing green dot and no connection
+         to anything: it read "Live Agent Terhubung" with every agent offline. The real
+         count is rendered into #agentStatusHeader by the dashboard. -->
+      <div class="sidebar-live-pill" id="agentStatusHeader" hidden>
+        <span class="pulse-dot"></span>
+        <span class="live-text" id="agentStatusText">—</span>
+      </div>
+      <nav id="nav" class="sidenav"></nav>
+      <div class="side-foot">
+        <div class="user-profile">
+          <div class="user-avatar" id="avatarInitials">AD</div>
+          <div class="user-meta">
+            <span id="who" class="user-name">Admin</span>
+            <span id="whoRole" class="user-role-badge">ADMIN</span>
+          </div>
+        </div>
+        <button class="btn ghost sm logout-btn" id="logout" aria-label="Sign out" title="Sign out">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+            <polyline points="16 17 21 12 16 7"></polyline>
+            <line x1="21" y1="12" x2="9" y2="12"></line>
+          </svg>
+        </button>
+      </div>
+    </aside>
+    <div class="content">
+      <header class="topbar">
+        <button id="navToggle" class="btn ghost sm" aria-label="Toggle navigation" aria-expanded="false">☰</button>
+        <div class="crumb-wrap">
+          <span class="crumb-icon">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="2" y="3" width="20" height="14" rx="2"></rect><line x1="8" y1="21" x2="16" y2="21"></line><line x1="12" y1="17" x2="12" y2="21"></line>
+            </svg>
+          </span>
+          <h1 id="crumb" aria-live="polite">Dashboard</h1>
+        </div>
+        <span class="spacer"></span>
+        <div class="topbar-actions">
+          <button id="themeToggle" class="theme-toggle-btn" type="button" aria-label="Toggle theme" title="Toggle theme"></button>
+          <!-- The agent-count pill that used to sit here carried the same
+               id="agentStatusHeader" as the sidebar one, so $('#agentStatusHeader') in
+               app.js always resolved to the sidebar copy and this element kept its static
+               "Agent Online" text forever -- a live-looking claim no code path could
+               change. Only the sidebar pill is filled by the dashboard, so the duplicate
+               is removed rather than given a placeholder. -->
+          <span id="conn" class="pill ok">connected</span>
+        </div>
+      </header>
+      <!-- tabindex="-1" is what makes view.focus() in route() work: the panel is not in
+           the tab order, but it can still receive programmatic focus so a screen reader
+           lands on the newly rendered page instead of staying wherever the last click was. -->
+      <main id="view" tabindex="-1"></main>
+    </div>
+  </div>
+</div>
+
+<script type="module" src="/app.js"></script>
+</body>
+</html>
